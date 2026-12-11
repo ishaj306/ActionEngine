@@ -22,6 +22,10 @@ from fastapi import HTTPException
 
 __all__ = ["Limiter", "requests", "uploads"]
 
+#: Checks between sweeps of users whose window has emptied. Without a sweep the
+#: map keeps one entry per distinct caller for the life of the process.
+_SWEEP_EVERY = 1024
+
 
 class Limiter:
     """A fixed number of events per user per window."""
@@ -32,11 +36,15 @@ class Limiter:
         self.what = what
         self._events: dict[str, deque[float]] = defaultdict(deque)
         self._lock = Lock()
+        self._checks = 0
 
     def check(self, user_id: str) -> None:
         """Record one event, or raise 429 with a retry hint."""
         now = time.monotonic()
         with self._lock:
+            self._checks += 1
+            if self._checks % _SWEEP_EVERY == 0:
+                self._sweep(now)
             seen = self._events[user_id]
             while seen and now - seen[0] > self.window:
                 seen.popleft()
@@ -52,6 +60,20 @@ class Limiter:
                     headers={"Retry-After": str(wait)},
                 )
             seen.append(now)
+
+    def _sweep(self, now: float) -> None:
+        """Forget users with no event inside the window. Caller holds the lock."""
+        stale = [
+            user
+            for user, seen in self._events.items()
+            if not seen or now - seen[-1] > self.window
+        ]
+        for user in stale:
+            del self._events[user]
+
+    def tracked_users(self) -> int:
+        with self._lock:
+            return len(self._events)
 
     def reset(self) -> None:
         with self._lock:

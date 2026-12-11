@@ -356,3 +356,71 @@ class TestCrossDocument:
         )
 
         assert response.status_code == 422
+
+
+class TestFilenames:
+    def test_an_overlong_filename_is_capped_to_fit_the_column(self, client):
+        from app.main import MAX_FILENAME_CHARS
+
+        response = client.post(
+            "/v1/documents/text", json={"text": NOTICE, "filename": "a" * 5000}
+        )
+
+        assert response.status_code == 201
+        assert response.json()["filename"] == "a" * MAX_FILENAME_CHARS
+
+    def test_control_characters_are_stripped_from_a_filename(self, client):
+        response = client.post(
+            "/v1/documents/text",
+            json={"text": NOTICE, "filename": "notice\r\nFAKE LOG LINE.txt"},
+        )
+
+        assert response.json()["filename"] == "noticeFAKE LOG LINE.txt"
+
+    def test_a_blank_filename_falls_back_to_the_default(self, client):
+        response = client.post(
+            "/v1/documents/text", json={"text": NOTICE, "filename": " \n\t "}
+        )
+
+        assert response.json()["filename"] == "Pasted text"
+
+    def test_an_uploaded_file_name_is_capped_too(self, client):
+        from app.main import MAX_FILENAME_CHARS
+
+        response = client.post(
+            "/v1/documents",
+            files={"file": ("b" * 600 + ".txt", io.BytesIO(NOTICE.encode()), "text/plain")},
+        )
+
+        assert response.status_code == 201
+        assert len(response.json()["filename"]) == MAX_FILENAME_CHARS
+
+
+class TestDeletionIsRateLimited:
+    def test_deleting_counts_against_the_request_limit(self, client, monkeypatch):
+        from app.api.limits import requests
+
+        monkeypatch.setattr(requests, "allowance", 2)
+
+        codes = [client.delete("/v1/documents").status_code for _ in range(3)]
+
+        assert codes == [200, 200, 429]
+
+
+class TestLimiterMemory:
+    def test_idle_users_are_swept_from_the_limiter(self, monkeypatch):
+        from app.api import limits
+
+        limiter = limits.Limiter(allowance=5, window_seconds=60, what="requests")
+        clock = [1000.0]
+        monkeypatch.setattr(limits.time, "monotonic", lambda: clock[0])
+        monkeypatch.setattr(limits, "_SWEEP_EVERY", 10)
+
+        for n in range(9):
+            limiter.check(f"user_{n}")
+        assert limiter.tracked_users() == 9
+
+        clock[0] += 120  # every earlier event is now outside the window
+        limiter.check("user_late")  # the 10th check triggers a sweep
+
+        assert limiter.tracked_users() == 1
