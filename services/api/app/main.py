@@ -47,6 +47,11 @@ logger = logging.getLogger("action_engine")
 #: Refuse anything larger before reading it into memory.
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
 
+#: Longest stored filename. The SQL column is VARCHAR(512); Postgres rejects a
+#: longer value outright, which would turn a long client-supplied name into a
+#: 500 after the analysis had already run. 255 is what filesystems allow anyway.
+MAX_FILENAME_CHARS = 255
+
 #: Documents retained in process. Oldest are evicted; this is a demo cache, not
 #: a database, and the eviction is what keeps memory bounded.
 MAX_RETAINED_DOCUMENTS = 64
@@ -164,7 +169,9 @@ async def upload(
 
     document = parse(payload, filename=file.filename)
     result = _record(
-        document, filename=file.filename or "untitled", owner_id=caller.user_id
+        document,
+        filename=_clean_filename(file.filename, default="untitled"),
+        owner_id=caller.user_id,
     ).analysis
 
     # Filename and counts only. A log line is the easiest place for document
@@ -204,9 +211,21 @@ def upload_text(
     document = from_text(text)
     return _record(
         document,
-        filename=body.get("filename") or "Pasted text",
+        filename=_clean_filename(body.get("filename"), default="Pasted text"),
         owner_id=caller.user_id,
     ).analysis
+
+
+def _clean_filename(name: str | None, *, default: str) -> str:
+    """A client-supplied filename made safe to store and display.
+
+    Control characters are dropped (a newline in a name would forge a log
+    line) and the length is capped to fit the column.
+    """
+    cleaned = "".join(
+        character for character in (name or "") if character.isprintable()
+    ).strip()
+    return cleaned[:MAX_FILENAME_CHARS].rstrip() or default
 
 
 def _record(
@@ -445,6 +464,7 @@ def delete_document(
     document_id: str,
     caller: Principal = Depends(current_user),
 ) -> None:
+    request_limit.check(caller.user_id)
     if not store.delete(document_id, owner_id=caller.user_id):
         raise HTTPException(status_code=404, detail="No such document.")
 
@@ -461,6 +481,7 @@ def delete_everything(caller: Principal = Depends(current_user)) -> DeletionOut:
     take all of it back in one action, without contacting anybody, is part of
     what makes handing it over reasonable in the first place.
     """
+    request_limit.check(caller.user_id)
     removed = store.delete_all(owner_id=caller.user_id)
     logger.info("deleted %d documents for %s", removed, caller.user_id)
     return DeletionOut(deleted=removed)
