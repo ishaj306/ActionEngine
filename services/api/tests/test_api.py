@@ -240,7 +240,7 @@ class TestWorkingState:
         assert client.patch("/v1/documents/nope", json={}).status_code == 404
 
     def test_the_browser_is_allowed_to_send_a_patch(self, client, analysed):
-        """A method missing from the CORS allow-list fails at preflight.
+        """A method or header missing from the CORS allow-list fails at preflight.
 
         The request never reaches the handler, so every server-side test still
         passes while the feature is dead in a browser.
@@ -250,12 +250,13 @@ class TestWorkingState:
             headers={
                 "Origin": "http://localhost:3000",
                 "Access-Control-Request-Method": "PATCH",
-                "Access-Control-Request-Headers": "content-type",
+                "Access-Control-Request-Headers": "content-type, authorization",
             },
         )
 
         assert response.status_code == 200
         assert "PATCH" in response.headers["access-control-allow-methods"]
+        assert "authorization" in response.headers["access-control-allow-headers"].lower()
 
 
 class TestExportEndpoints:
